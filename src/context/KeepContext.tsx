@@ -513,23 +513,39 @@ export function KeepProvider({
       setTotalNotesCount(pagedResult.totalCount);
       setTotalPages(pagedResult.totalPages);
 
+      // Defer non-critical heavy work until after the first notes paint so refresh never freezes the UI
+      const runWhenIdle = (fn: () => void, timeout = 1500) => {
+        if (typeof window === 'undefined') return;
+        const w = window as unknown as {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        };
+        if (typeof w.requestIdleCallback === 'function') {
+          w.requestIdleCallback(fn, { timeout });
+        } else {
+          setTimeout(fn, 300);
+        }
+      };
+
       // Fast summary counts via index
       getNotesCountsSummaryFromDB(storedCategories.map((c) => c.name)).then((counts) => {
         setTotalActiveNotesCount(counts.totalActive);
         setCategoryCounts(counts.byCategory);
       }).catch(() => {});
 
-      getStructureSummaryFromDB()
-        .then(({ hubTrees: trees, unconnectedCount: uCount }) => {
-          setHubTrees(trees);
-          setUnconnectedCount(uCount);
-        })
-        .catch(() => {});
-
-      getDatabaseStatsFromDB().then((stats) => setDatabaseStats(stats)).catch(() => {});
+      runWhenIdle(() => {
+        getStructureSummaryFromDB()
+          .then(({ hubTrees: trees, unconnectedCount: uCount }) => {
+            setHubTrees(trees);
+            setUnconnectedCount(uCount);
+          })
+          .catch(() => {});
+        getDatabaseStatsFromDB().then((stats) => setDatabaseStats(stats)).catch(() => {});
+      });
 
       // Hydrate offline media object URLs in the background without blocking first paint
-      initLocalMediaCache().catch(() => {});
+      runWhenIdle(() => {
+        initLocalMediaCache().catch(() => {});
+      }, 3000);
 
       // Sync stored integration configurations (Jira, Supportbench, Ollama, Google Drive) from IndexedDB to localStorage if not yet set
       const syncSettingKeys = [
@@ -935,7 +951,9 @@ export function KeepProvider({
       return;
     }
     skipInitialPagedFetchRef.current = false;
-    const timer = setTimeout(() => {
+    let cancelled = false;
+
+    const runFetch = () => {
       getNotesPagedFromDB({
         filter: currentFilter,
         category: selectedCategory,
@@ -946,14 +964,28 @@ export function KeepProvider({
         hideSubnotes: hideSubnotesFromFeed,
       })
         .then((res) => {
-          setNotes((prev) => mergePagedNotes(prev, res.notes));
-          setTotalNotesCount(res.totalCount);
-          setTotalPages(res.totalPages);
+          if (cancelled) return;
+          React.startTransition(() => {
+            setNotes((prev) => mergePagedNotes(prev, res.notes));
+            setTotalNotesCount(res.totalCount);
+            setTotalPages(res.totalPages);
+          });
         })
         .catch(() => {});
-    }, searchQuery ? 120 : 0);
+    };
 
-    return () => clearTimeout(timer);
+    if (searchQuery) {
+      const timer = setTimeout(runFetch, 120);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+      };
+    }
+
+    runFetch();
+    return () => {
+      cancelled = true;
+    };
   }, [currentFilter, selectedCategory, selectedLabel, searchQuery, currentPage, pageSize, hideSubnotesFromFeed, isLoading, mergePagedNotes]);
 
   // Database stats and benchmark runner

@@ -76,10 +76,22 @@ export const NotesGrid: React.FC<NotesGridProps> = ({
   const isNotesOrCategory = currentFilter === 'notes' || currentFilter === 'category' || searchQuery.trim().length > 0;
 
   const viewFilteredNotes = useMemo(() => {
+    const hasSearch = searchQuery.trim().length > 0;
     if (currentFilter === 'trash') return notes.filter((n) => n.isTrash);
     if (currentFilter === 'archive') return notes.filter((n) => !n.isTrash && n.isArchived);
+    if (!hasSearch && currentFilter === 'category' && selectedCategory) {
+      const target = selectedCategory.toLowerCase();
+      return notes.filter(
+        (n) => !n.isTrash && !n.isArchived && (n.category || '').toLowerCase() === target
+      );
+    }
+    if (!hasSearch && currentFilter === 'label' && selectedLabel) {
+      return notes.filter(
+        (n) => !n.isTrash && !n.isArchived && n.labels?.includes(selectedLabel)
+      );
+    }
     return notes.filter((n) => !n.isTrash && !n.isArchived);
-  }, [notes, currentFilter]);
+  }, [notes, currentFilter, selectedCategory, selectedLabel, searchQuery]);
 
   const pagedPinnedNotes = useMemo(() => {
     return isNotesOrCategory ? viewFilteredNotes.filter((n) => n.isPinned) : [];

@@ -19,6 +19,7 @@ interface KeepDB extends DBSchema {
       'by-archived': number;
       'by-trash': number;
       'by-category': string;
+      'by-category-updated': [string, number];
       'by-isBenchmark': number;
       'by-parent': string;
     };
@@ -85,7 +86,7 @@ export interface KeepMediaRecord {
 }
 
 const DB_NAME = 'google-keep-local-db';
-const DB_VERSION = 7;
+const DB_VERSION = 8;
 
 let dbPromise: Promise<IDBPDatabase<KeepDB>> | null = null;
 
@@ -105,6 +106,7 @@ export function getKeepDB() {
           noteStore.createIndex('by-archived', 'isArchived');
           noteStore.createIndex('by-trash', 'isTrash');
           noteStore.createIndex('by-category', 'category');
+          noteStore.createIndex('by-category-updated', ['category', 'updatedAt']);
           noteStore.createIndex('by-isBenchmark', 'isBenchmark');
           noteStore.createIndex('by-parent', 'parentNoteId');
         } else {
@@ -123,6 +125,9 @@ export function getKeepDB() {
           }
           if (!noteStore.indexNames.contains('by-category')) {
             noteStore.createIndex('by-category', 'category');
+          }
+          if (!noteStore.indexNames.contains('by-category-updated')) {
+            noteStore.createIndex('by-category-updated', ['category', 'updatedAt']);
           }
           if (!noteStore.indexNames.contains('by-isBenchmark')) {
             noteStore.createIndex('by-isBenchmark', 'isBenchmark');
@@ -392,6 +397,13 @@ export async function getHubTreesFromDB(): Promise<HubTreeRecord[]> {
 
 function computeHubTrees(activeNotes: Note[]): HubTreeRecord[] {
   const byId = new Map(activeNotes.map((n) => [n.id, n]));
+  const childrenByParent = new Map<string, Note[]>();
+  for (const n of activeNotes) {
+    if (!n.parentNoteId) continue;
+    const arr = childrenByParent.get(n.parentNoteId);
+    if (arr) arr.push(n);
+    else childrenByParent.set(n.parentNoteId, [n]);
+  }
   const hubs = activeNotes
     .filter((n) => Boolean(n.isHub))
     .sort((a, b) => {
@@ -407,8 +419,8 @@ function computeHubTrees(activeNotes: Note[]): HubTreeRecord[] {
         childMap.set(child.id, child);
       }
     }
-    for (const n of activeNotes) {
-      if (n.parentNoteId === hub.id && !childMap.has(n.id)) {
+    for (const n of childrenByParent.get(hub.id) || []) {
+      if (!childMap.has(n.id)) {
         childMap.set(n.id, n);
       }
     }
@@ -566,6 +578,89 @@ export async function getNotesPagedFromDB(params: {
       pageSize,
       totalPages,
     };
+  }
+
+  // 1.7. FAST CATEGORY INDEX PATH
+  // Uses the [category, updatedAt] compound index so only the rows of the visible page
+  // are read/deserialized instead of every note in the category (or the whole store).
+  if (filter === 'category' && category && q.length === 0) {
+    const tx = db.transaction('notes', 'readonly');
+    const store = tx.store;
+    if (store.indexNames.contains('by-category-updated')) {
+      const range = IDBKeyRange.bound([category, -Infinity], [category, Infinity]);
+      const targetSkip = (page - 1) * pageSize;
+      const needUnpinned = targetSkip + pageSize;
+      const extraPinScanLimit = 300;
+
+      const pinned: Note[] = [];
+      const unpinned: Note[] = [];
+      let extraScanned = 0;
+      let exhausted = true;
+
+      let cursor = await store.index('by-category-updated').openCursor(range, 'prev');
+      while (cursor) {
+        const note = cursor.value;
+        if (!note.isTrash && !note.isArchived && !(hideSubnotes && note.parentNoteId)) {
+          if (note.isPinned) {
+            pinned.push(note);
+          } else if (unpinned.length < needUnpinned) {
+            unpinned.push(note);
+          }
+        }
+        if (unpinned.length >= needUnpinned) {
+          extraScanned++;
+          if (extraScanned > extraPinScanLimit) {
+            exhausted = false;
+            break;
+          }
+        }
+        cursor = await cursor.continue();
+      }
+
+      pinned.sort(compareNotesPinnedFirst);
+      let totalCount: number;
+      if (exhausted) {
+        totalCount = pinned.length + unpinned.length;
+      } else {
+        totalCount = await store.index('by-category').count(IDBKeyRange.only(category));
+      }
+      const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+      const effectivePage = Math.min(page, totalPages);
+      const skip = (effectivePage - 1) * pageSize;
+
+      const pageNotes: Note[] = [];
+      if (skip < pinned.length) {
+        pageNotes.push(...pinned.slice(skip, skip + pageSize));
+      }
+      const remaining = pageSize - pageNotes.length;
+      if (remaining > 0) {
+        const unpinnedStart = Math.max(0, skip - pinned.length);
+        pageNotes.push(...unpinned.slice(unpinnedStart, unpinnedStart + remaining));
+      }
+      return { notes: pageNotes, totalCount, page: effectivePage, pageSize, totalPages };
+    }
+
+    // Fallback (index not available): read the whole category via by-category
+    if (store.indexNames.contains('by-category')) {
+      const catNotes = await store.index('by-category').getAll(IDBKeyRange.only(category));
+      const filtered = catNotes.filter((note) => {
+        if (note.isTrash || note.isArchived) return false;
+        if (hideSubnotes && note.parentNoteId) return false;
+        return true;
+      });
+      filtered.sort(compareNotesPinnedFirst);
+      const totalCount = filtered.length;
+      const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+      const effectivePage = Math.min(page, totalPages);
+      const startIndex = (effectivePage - 1) * pageSize;
+      return {
+        notes: filtered.slice(startIndex, startIndex + pageSize),
+        totalCount,
+        page: effectivePage,
+        pageSize,
+        totalPages,
+      };
+    }
   }
 
   // 2. CURSOR PAGINATION FOR GENERAL BROWSING

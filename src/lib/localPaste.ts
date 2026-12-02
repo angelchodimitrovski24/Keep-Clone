@@ -165,11 +165,17 @@ export async function initLocalMediaCache(): Promise<void> {
   if (typeof window === 'undefined') return;
   try {
     const records = await getAllMediaFromDB();
+    let processed = 0;
     for (const record of records) {
       if (record && record.blob) {
         const blobUrl = URL.createObjectURL(record.blob);
         registerMediaBlobUrl(record.id, blobUrl);
         registerMediaBlobUrl(record.fileName, blobUrl);
+      }
+      processed++;
+      // Yield to the main thread regularly so the UI never freezes while hydrating
+      if (processed % 20 === 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
     }
   } catch (err) {

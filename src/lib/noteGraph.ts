@@ -108,6 +108,7 @@ function extractTicketKeys(text: string): Set<string> {
 export function buildConnectedNoteIdsSet(activeNotes: Note[]): Set<string> {
   const connected = new Set<string>();
   const titleToId = new Map<string, string>();
+  const idLowerToId = new Map<string, string>();
 
   for (const n of activeNotes) {
     if (n.isTrash) continue;
@@ -115,6 +116,8 @@ export function buildConnectedNoteIdsSet(activeNotes: Note[]): Set<string> {
     if (t && !titleToId.has(t)) {
       titleToId.set(t, n.id);
     }
+    const idLower = n.id.toLowerCase();
+    if (!idLowerToId.has(idLower)) idLowerToId.set(idLower, n.id);
   }
 
   for (const n of activeNotes) {
@@ -155,8 +158,8 @@ export function buildConnectedNoteIdsSet(activeNotes: Note[]): Set<string> {
           connected.add(resolvedId);
         } else {
           // token may already be an id
-          const byId = activeNotes.find((cand) => cand.id.toLowerCase() === token);
-          if (byId) connected.add(byId.id);
+          const byId = idLowerToId.get(token);
+          if (byId) connected.add(byId);
         }
       }
     }
